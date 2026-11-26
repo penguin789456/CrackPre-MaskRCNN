@@ -22,16 +22,33 @@
 
 安全性：本模組不會自動起飛。停止偵測時只把速度歸零讓它懸停，不會擅自降落——
 自動降落在半空中可能比懸停更危險。要降落一律由使用者明確操作。
+
+飛行狀態不能只靠自己送過的指令推算：Tello 會因為電量低等原因自行落地，
+App 若不知道，之後的 land 會被拒（在地上送 land → error）、takeoff 鍵又不亮。
+所以 `_poll_state` 每秒對照狀態封包的高度，連續回報 0 就判定已落地。
 """
 from __future__ import annotations
 
 from PySide6.QtCore import QObject, QTimer, Signal
+
+from .sources import flush_responses, stop_frame_reader, streamoff_once
 
 #: Tello SDK 建議的 rc 指令上限約 20 Hz
 RC_INTERVAL_MS = 50
 
 #: 狀態列更新頻率（讀的是狀態封包快取，不會送指令）
 STATE_INTERVAL_MS = 1000
+
+#: 飛行中連續幾次狀態封包看起來在地上，才判定機體已經（自行）落地。
+#: 狀態封包 10 Hz、_poll_state 1 Hz。
+LANDED_POLLS = 3
+
+#: 「在地上」的判斷：h == 0 且 tof 不超過這個值。Tello 停在地面時 tof 約 10 cm，
+#: 飛行中約等於高度 + 10；h 單獨看不可靠——地板沒紋理、光線差時飛行中也會
+#: 回報 0（實測按了起飛卻被拒，就是這樣誤判的）。tof 讀到 6553 是量不到，
+#: 也視為不在地上。
+LANDED_TOF_CM = 30
+
 
 DEFAULT_SPEED = 60
 
@@ -42,13 +59,15 @@ class TelloController(QObject):
     connected = Signal()
     disconnected = Signal()
     state_changed = Signal(str)      # 給狀態列顯示的文字
-    error = Signal(str)
+    error = Signal(str)              # 會彈窗；飛行中別用，彈窗會搶走鍵盤
+    notice = Signal(str)             # 只在狀態列提示
     flying_changed = Signal(bool)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._tello = None
         self._flying = False
+        self._ground_polls = 0       # 飛行中連續讀到高度 0 的次數
         self.speed = DEFAULT_SPEED
 
         self.left_right = 0
@@ -89,10 +108,7 @@ class TelloController(QObject):
         tello = Tello()
         tello.connect()                 # 沒回應會丟例外
         tello.set_speed(10)
-        try:
-            tello.streamoff()           # 上次沒關乾淨的話先關掉
-        except Exception:
-            pass
+        streamoff_once(tello)           # 上次沒關乾淨的話先關掉
         tello.streamon()
         self._tello = tello
         self._state_timer.start()
@@ -102,18 +118,33 @@ class TelloController(QObject):
     def close_connection(self) -> None:
         self.stop_rc()
         self._state_timer.stop()
-        if self._tello is not None:
+        tello, self._tello = self._tello, None
+        if tello is not None:
+            # 先收讀取執行緒，再 streamoff（順序理由見 stop_frame_reader）
+            stop_frame_reader(tello)
+            if tello.stream_on:         # 「停止」可能已經關過了
+                streamoff_once(tello)
+            # 不能直接丟給 end()：它會照 djitellopy 自己記的 is_flying 送 land，
+            # 使用者選「保持懸停並中斷」時飛機照樣被降下來（實測 log 有）。
+            # 兩個旗標清掉後 end() 就只剩清 drones 表，之後 __del__ 再呼叫一次
+            # 也不會送任何指令（原本會在 sendto 之後 KeyError）。
+            tello.is_flying = False
+            tello.stream_on = False
             try:
-                self._tello.streamoff()
+                tello.end()
             except Exception:
                 pass
-            try:
-                self._tello.end()
-            except Exception:
-                pass
-            self._tello = None
         self._flying = False
+        self._ground_polls = 0
         self.disconnected.emit()
+
+    def _set_flying(self, flying: bool) -> None:
+        self._flying = flying
+        self._ground_polls = 0
+        if self._tello is not None:
+            # djitellopy 自己也記一份，end() 會拿它決定要不要送 land，保持同步
+            self._tello.is_flying = flying
+        self.flying_changed.emit(flying)
 
     # -- 飛行指令 ---------------------------------------------------------
 
@@ -121,25 +152,41 @@ class TelloController(QObject):
         if self._tello is None:
             self.error.emit("尚未連線到 Tello")
             return
+        if self._flying and not self._looks_landed():
+            # 按鈕會 disable，但 T 快速鍵不會；空中送 takeoff 只會換來 error×3。
+            # 狀態封包說它其實在地上就放行——這是落地判定沒抓到時的逃生口。
+            self.notice.emit("已在飛行中，忽略起飛")
+            return
+        flush_responses(self._tello)
         try:
             self._tello.takeoff()
         except Exception as exc:
-            self.error.emit(f"起飛失敗: {exc}")
+            # 飛機拒絕起飛多半是電量或溫度，把數字一起給使用者
+            self.error.emit(f"起飛失敗: {exc}" + "\n\n" + self._health_text())
             return
-        self._flying = True
-        self.flying_changed.emit(True)
+        self._set_flying(True)
         self.start_rc()
 
     def land(self) -> None:
         if self._tello is None:
             return
         self.stop_rc()
+        flush_responses(self._tello)
         try:
             self._tello.land()
         except Exception as exc:
-            self.error.emit(f"降落失敗: {exc}")
-        self._flying = False
-        self.flying_changed.emit(False)
+            # 失敗不代表還在飛（最常見反而是它早就自己落地了）。狀態封包說在
+            # 地上就直接標成落地；否則不動 _flying，把 rc 迴圈開回去讓飛手保有
+            # 操控，再按一次 L 即可。不用 error：彈窗會搶鍵盤。
+            if self._looks_landed():
+                self._set_flying(False)
+                self.notice.emit("降落指令被拒，但機體回報已在地面")
+            else:
+                self.notice.emit(f"降落指令被拒：{exc}")
+                if self._flying:
+                    self.start_rc()
+            return
+        self._set_flying(False)
 
     def emergency(self) -> None:
         """立刻切斷馬達。機體會直接墜落，只在必要時使用。"""
@@ -150,8 +197,7 @@ class TelloController(QObject):
             self._tello.emergency()
         except Exception as exc:
             self.error.emit(f"緊急停止失敗: {exc}")
-        self._flying = False
-        self.flying_changed.emit(False)
+        self._set_flying(False)
 
     # -- rc 迴圈 ----------------------------------------------------------
 
@@ -182,16 +228,49 @@ class TelloController(QObject):
             # rc 是每 50 ms 一次的高頻指令，偶爾掉一次不值得洗版
             pass
 
+    # -- 狀態封包 -----------------------------------------------------------
+    # djitellopy 的 get_* 從狀態封包快取讀，不送指令、不阻塞。
+
+    def _state_field(self, name: str):
+        try:
+            return self._tello.get_state_field(name)
+        except Exception:
+            return None
+
+    def _looks_landed(self) -> bool:
+        """狀態封包看起來是停在地上。判斷標準見 LANDED_TOF_CM。"""
+        if self._tello is None:
+            return False
+        h = self._state_field("h")
+        if h is None or h > 0:
+            return False
+        tof = self._state_field("tof")
+        return tof is None or tof <= LANDED_TOF_CM
+
+    def _health_text(self) -> str:
+        bat = self._state_field("bat")
+        temp = self._state_field("temph")
+        return f"電量 {bat}%　溫度 {temp}°C"
+
     def _poll_state(self) -> None:
         if self._tello is None:
             return
-        try:
-            # djitellopy 從狀態封包快取讀取，不會送指令，所以不會阻塞
-            bat = self._tello.get_battery()
-            h = self._tello.get_height()
-            self.state_changed.emit(f"電量 {bat}%　高度 {h} cm")
-        except Exception:
+        bat = self._state_field("bat")
+        h = self._state_field("h")
+        if bat is None or h is None:
             self.state_changed.emit("狀態讀取失敗")
+            return
+        self.state_changed.emit(f"電量 {bat}%　高度 {h} cm")
+
+        # 對照實際狀態：機體自行落地（電量低保護等）App 才會知道
+        if not self._flying:
+            return
+        self._ground_polls = self._ground_polls + 1 if self._looks_landed() else 0
+        if self._ground_polls >= LANDED_POLLS:
+            self.stop_rc()
+            self._set_flying(False)
+            self.notice.emit(
+                f"機體已自行落地（{self._health_text()}），請確認後再起飛")
 
     # -- 鍵盤 -------------------------------------------------------------
 

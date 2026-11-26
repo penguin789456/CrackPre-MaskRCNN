@@ -74,6 +74,10 @@ class DetectionWorker(QObject):
         self._engine = engine
         self._backend = backend
 
+    @property
+    def backend(self) -> CaptureBackend:
+        return self._backend
+
     @Slot()
     def run(self) -> None:
         try:

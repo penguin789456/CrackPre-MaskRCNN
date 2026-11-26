@@ -78,6 +78,8 @@ class MainWindow(QMainWindow):
         self._tello = TelloController(self)
         self._tello.error.connect(
             lambda m: QMessageBox.warning(self, "Tello", m))
+        self._tello.notice.connect(
+            lambda m: self.statusBar().showMessage(m, 8000))
         self._tello.state_changed.connect(self._on_tello_state)
         self._tello.flying_changed.connect(self._on_flying_changed)
 
@@ -451,6 +453,11 @@ class MainWindow(QMainWindow):
                 return
             if answer == QMessageBox.Yes:
                 self._tello.land()
+        # 影像執行緒還在讀這條連線的話要先停：連線關掉後它下一次 read 會
+        # 重新開一個影像讀取器、卡 5 秒等封包，最後彈一個「偵測發生錯誤」。
+        if (self._worker is not None
+                and isinstance(self._worker.backend, TelloBackend)):
+            self._stop_stream_sync()
         self._tello.close_connection()
         self._update_flight_buttons()
         self.tello_state.setText("未連線")
@@ -658,6 +665,14 @@ class MainWindow(QMainWindow):
             self.stop_btn.setEnabled(False)
             self.stop_btn.setText("停止中…")
             self._worker.stop()
+
+    def _stop_stream_sync(self) -> None:
+        """同步停掉影像執行緒並等它結束。收尾用；平常按「停止」走 _on_stop。"""
+        if self._worker is not None:
+            self._worker.stop()
+        if self._thread is not None:
+            self._thread.quit()
+            self._thread.wait(5000)
 
     def _on_finished(self, n: int) -> None:
         if self._thread is not None:
@@ -904,11 +919,7 @@ class MainWindow(QMainWindow):
             else:
                 self._tello.stop_rc()   # 至少把速度歸零，不要讓它照舊速度飄走
 
-        if self._worker is not None:
-            self._worker.stop()
-        if self._thread is not None:
-            self._thread.quit()
-            self._thread.wait(3000)
+        self._stop_stream_sync()
         if self._tello.is_connected:
             self._tello.close_connection()
         super().closeEvent(event)

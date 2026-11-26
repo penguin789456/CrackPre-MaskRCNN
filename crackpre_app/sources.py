@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from abc import ABC, abstractmethod
 from typing import Optional
 
@@ -189,42 +191,199 @@ class TelloBackend(CaptureBackend):
         self._owns = tello is None
 
     def start(self) -> None:
-        if self._tello is not None:
-            return                      # 外部已經連好線了
-        from djitellopy import Tello
+        if self._tello is None:
+            from djitellopy import Tello
 
-        self._tello = Tello()
-        self._tello.connect()
-        self._tello.streamon()
+            self._tello = Tello()
+            self._tello.connect()
+        # 借來的連線也可能串流已關（上一次「停止」關的），要開回來
+        if not self._tello.stream_on:
+            self._tello.streamon()
+        ensure_frame_reader(self._tello)
+
+    #: 第一格畫面最多等這麼久；Tello 正常 streamon 後 2–3 秒就有畫面
+    FIRST_FRAME_TIMEOUT_S = 10.0
 
     def read(self) -> Optional[np.ndarray]:
-        import cv2
-
         if self._tello is None:
             raise RuntimeError("backend not started")
-        frame = self._tello.get_frame_read().frame
+        reader = ensure_frame_reader(self._tello)
+        frame = reader.frame
         if frame is None:
-            return None
-        # djitellopy 給的是 RGB，全專案統一用 BGR
-        return cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+            if not reader.wait_frame(self.FIRST_FRAME_TIMEOUT_S):
+                raise RuntimeError(
+                    f"Tello 影像串流 {self.FIRST_FRAME_TIMEOUT_S:.0f} 秒內沒有畫面，"
+                    "請再按一次「連線」")
+            frame = reader.frame
+        return frame
 
     def stop(self) -> None:
-        if self._tello is not None and self._owns:
-            try:
-                self._tello.streamoff()
-            except Exception:
-                pass
+        """停止影像：收掉讀取執行緒並 streamoff。
+
+        借來的連線也一樣做。串流不關的話飛機會一直往 UDP 11111 推封包，
+        下次連線時解碼器接在一段殘缺的 H.264 中間，畫面容易卡住不動；
+        關掉、下次 start() 再 streamon，從乾淨的關鍵幀開始。
+        """
+        if self._tello is None:
+            return
+        stop_frame_reader(self._tello)
+        streamoff_once(self._tello)
 
     def release(self) -> None:
-        if not self._owns:
-            return                      # 連線是別人的，不要動
         self.stop()
+        if not self._owns:
+            return                      # 連線是別人的，只關影像不斷線
         if self._tello is not None:
+            # 不讓 end() 依它自己記的 is_flying 偷偷送 land；串流也已經關了
+            self._tello.is_flying = False
+            self._tello.stream_on = False
             try:
                 self._tello.end()
             except Exception:
                 pass
             self._tello = None
+
+
+class TelloFrameReader:
+    """Tello 影像讀取執行緒，取代 djitellopy 的 ``BackgroundFrameRead``。
+
+    原版把 container 開成讀取永不逾時（``timeout=(5, None)``），串流一停
+    ——降落、緊急停止、Wi-Fi 掉——執行緒就永遠卡在 ``av_read_frame``，
+    ``stop()`` 設的旗標沒人看，container 關不掉、UDP 11111 一直被占，下一次
+    streamon 之後 ``av.open`` 只會 ``bind failed (10048)``。實測過的 log 裡
+    每次重連失敗都是這條路。
+
+    這裡讀取有 1 秒逾時。PyAV 的逾時一觸發 container 就報廢（實測：之後每次
+    decode 都立刻 ExitError，就算封包回來了也一樣），所以做法是關掉重開，
+    直到 ``stop()`` 或畫面回來。stop() 之後最多 ``OPEN_TIMEOUT_S`` 秒執行緒
+    一定結束、port 一定釋放。
+
+    ``frame`` 直接給 BGR（全專案統一），省掉一次色彩轉換。
+    """
+
+    OPEN_TIMEOUT_S = 3.0
+    READ_TIMEOUT_S = 1.0
+    #: av.open 立刻失敗（例如 port 還被舊的讀取器占著）時，隔多久再試
+    RETRY_DELAY_S = 0.5
+
+    def __init__(self, address: str) -> None:
+        self.address = address
+        self.stopped = False
+        self._frame: Optional[np.ndarray] = None
+        self._lock = threading.Lock()
+        self._got_first = threading.Event()
+        self.worker = threading.Thread(
+            target=self._run, name="tello-video", daemon=True)
+        self.worker.start()
+
+    @property
+    def frame(self) -> Optional[np.ndarray]:
+        with self._lock:
+            return self._frame
+
+    def wait_frame(self, timeout: float) -> bool:
+        return self._got_first.wait(timeout)
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def _run(self) -> None:
+        import av
+
+        while not self.stopped:
+            started = time.monotonic()
+            try:
+                container = av.open(
+                    self.address,
+                    timeout=(self.OPEN_TIMEOUT_S, self.READ_TIMEOUT_S))
+            except Exception:
+                # 逾時（沒封包）就直接再試；其他錯誤（port 被占等）稍等一下
+                if time.monotonic() - started < self.RETRY_DELAY_S:
+                    time.sleep(self.RETRY_DELAY_S)
+                continue
+            try:
+                for frame in container.decode(video=0):
+                    if self.stopped:
+                        break
+                    arr = frame.to_ndarray(format="bgr24")
+                    with self._lock:
+                        self._frame = arr
+                    self._got_first.set()
+            except Exception:
+                pass                    # 讀取逾時或解碼錯誤：重開
+            finally:
+                container.close()
+
+
+def ensure_frame_reader(tello) -> TelloFrameReader:
+    """拿到這條 Tello 連線的影像讀取器，沒有就建一個。
+
+    掛在 ``tello.background_frame_read`` 上，讓 djitellopy 自己的 ``streamoff()``
+    / ``end()`` 也會呼叫到它的 ``stop()``。
+    """
+    reader = getattr(tello, "background_frame_read", None)
+    if not isinstance(reader, TelloFrameReader):
+        if reader is not None:
+            stop_frame_reader(tello)    # 別人建的 djitellopy 原版，先收掉
+        reader = TelloFrameReader(tello.get_udp_video_address())
+        tello.background_frame_read = reader
+    return reader
+
+
+def flush_responses(tello) -> None:
+    """丟掉 djitellopy 回應佇列裡的舊資料。
+
+    那個佇列是永不清空的 FIFO：某個指令逾時後才到的回覆，會被下一個指令當成
+    自己的結果（實測 land 逾時後，接著的 takeoff 就把那個 'error' 吃掉了，
+    之後每個回應都錯一格）。送重要指令前先清。
+    """
+    try:
+        tello.get_own_udp_object()["responses"].clear()
+    except Exception:
+        pass
+
+
+#: 收尾用的 streamoff 只送一次、等這麼久。djitellopy 預設 3 次 × 7 秒，
+#: 飛機不回應時會凍 21 秒。
+STREAMOFF_TIMEOUT_S = 3.0
+
+
+def streamoff_once(tello, timeout: float = STREAMOFF_TIMEOUT_S) -> None:
+    """送一次 streamoff、最多等 timeout 秒，結果不重要。"""
+    flush_responses(tello)
+    try:
+        tello.send_command_with_return("streamoff", timeout=timeout)
+    except Exception:
+        pass
+    tello.stream_on = False
+
+
+def stop_frame_reader(tello, timeout: float = 4.5) -> None:
+    """把影像讀取執行緒收掉，釋放 UDP 11111。
+
+    我們自己的 TelloFrameReader 讀取有逾時，最慢 OPEN_TIMEOUT_S 秒內一定結束並
+    自己關 container。若掛著的是 djitellopy 原版（stop() 只設旗標、要等下一格
+    才關），就等它一下；還活著的話也不能從這邊關 container——PyAV 不是執行緒
+    安全的——只能放著。
+    """
+    reader = getattr(tello, "background_frame_read", None)
+    if reader is None:
+        return
+    reader.stop()
+    worker = getattr(reader, "worker", None)
+    if worker is not None and worker.is_alive():
+        worker.join(timeout)
+    if isinstance(reader, TelloFrameReader):
+        if worker.is_alive():
+            print("[tello] 影像讀取執行緒未在時限內結束（不應發生）")
+    elif worker is None or not worker.is_alive():
+        try:
+            reader.container.close()    # 執行緒先前因例外死掉時補關
+        except Exception:
+            pass
+    else:
+        print("[tello] djitellopy 影像讀取執行緒未結束，UDP 11111 可能仍被占用")
+    tello.background_frame_read = None
 
 
 class RtspBackend(CaptureBackend):
