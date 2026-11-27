@@ -391,16 +391,31 @@ class RtspBackend(CaptureBackend):
 
     有 GStreamer 就優先用，否則退回 OpenCV 內建的 FFmpeg。opencv-python 的
     wheel 已經帶 H.265 解碼，所以沒裝 GStreamer 也能運作。
+
+    擷取一律在自己的執行緒全速讀，read() 只拿最新一格。呼叫端讀得比相機慢
+    （預覽節流、推論）時，FFmpeg 的接收 buffer 會滿、封包被丟，H.265 就找不到
+    參考幀（log 洗出 "Could not find ref with POC"），畫面變成灰底加方塊。
+    實測 30 fps 的相機，每格多等 40 ms 就從 1 次錯誤變 17 次。
     """
 
     name = "rtsp"
 
     DEFAULT_URL = "rtsp://192.168.144.25:8554/main.264"
 
+    #: 這麼久沒有新畫面就當作串流斷了，read() 回 None
+    READ_TIMEOUT_S = 5.0
+
     def __init__(self, url: str = DEFAULT_URL, prefer_gstreamer: bool = True) -> None:
         self.url = url or self.DEFAULT_URL
         self.prefer_gstreamer = prefer_gstreamer
         self._cap = None
+        self._thread: Optional[threading.Thread] = None
+        self._cond = threading.Condition()
+        self._frame: Optional[np.ndarray] = None
+        self._seq = 0                # 擷取執行緒每拿到一格 +1
+        self._taken = 0              # read() 上次交出去的 _seq
+        self._running = False
+        self._ended = False
 
     @staticmethod
     def gstreamer_available() -> bool:
@@ -438,14 +453,50 @@ class RtspBackend(CaptureBackend):
             raise RuntimeError(f"無法連上 RTSP 來源: {self.url}")
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self._cap = cap
+        self._frame = None
+        self._seq = self._taken = 0
+        self._running = True
+        self._ended = False
+        self._thread = threading.Thread(
+            target=self._grab_loop, name="rtsp-grab", daemon=True)
+        self._thread.start()
+
+    def _grab_loop(self) -> None:
+        cap = self._cap
+        while self._running:
+            ok, frame = cap.read()
+            with self._cond:
+                if not ok:
+                    self._ended = True
+                    self._cond.notify_all()
+                    return
+                self._frame = frame
+                self._seq += 1
+                self._cond.notify_all()
 
     def read(self) -> Optional[np.ndarray]:
-        if self._cap is None:
+        """等下一格新畫面（不會重複交出同一格）；串流結束或逾時回 None。"""
+        if self._thread is None:
             raise RuntimeError("backend not started")
-        ok, frame = self._cap.read()
-        return frame if ok else None
+        with self._cond:
+            got_new = self._cond.wait_for(
+                lambda: self._seq != self._taken or self._ended or not self._running,
+                timeout=self.READ_TIMEOUT_S)
+            if not got_new or self._seq == self._taken:
+                return None
+            self._taken = self._seq
+            return self._frame
 
     def stop(self) -> None:
+        # 先等擷取執行緒結束再 release：VideoCapture 不能一邊 read 一邊 release
+        self._running = False
+        with self._cond:
+            self._cond.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=self.READ_TIMEOUT_S)
+            if self._thread.is_alive():
+                print("[rtsp] 擷取執行緒未在時限內結束")
+                return               # 還在 read 裡，不能 release；交給 daemon 收尾
         if self._cap is not None:
             self._cap.release()
 
