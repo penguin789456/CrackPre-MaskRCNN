@@ -1,5 +1,23 @@
 # 更新紀錄
 
+## 3.7.0
+
+### 新增
+
+- **設定可選推論裝置**（自動 / 顯卡 / 只用 CPU，`CRACK_DEVICE`）。三個後端都
+  遵守；選顯卡但無法使用時退回 CPU，狀態列顯示實際裝置與是否退回。
+- **設定畫面可切換推論框架**：onnxruntime 的 CPU / DirectML / CUDA 版、
+  torch 的 CPU / CUDA 版。按「安裝並重新啟動」會關閉程式、另開視窗跑 pip、
+  裝完自動重開（已載入的 DLL 被鎖住，無法在程式內直接換）。PyTorch CUDA 版
+  依驅動支援的 CUDA 版本挑 wheel。
+- `tools/convert_ts_to_onnx.py`：從 `model.ts` 直接轉 ONNX，不需要 detectron2。
+  ONNX 後端已對 TorchScript 做過 84 張的跨解析度回歸，結果相符。
+
+### 修正
+
+- **ONNX 後端在 Anaconda 建的 venv 載不起來**（WinError 1114），`auto` 默默
+  退回 torchscript。改為 import 前先載入 System32 的 VC++ 執行階段。
+
 ## 3.6.0
 
 PySide6 桌面前端，取代原本三支各自為政的 OpenCV HighGUI / pygame 腳本。

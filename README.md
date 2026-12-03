@@ -1,4 +1,4 @@
-# CrackPre 3.6.0 — 使用說明
+# CrackPre 3.7.0 — 使用說明
 
 用 Mask R-CNN 偵測混凝土裂縫。支援 Tello EDU、RTSP 串流、本機影片與既有圖片，
 結果可手動推播到 LINE。

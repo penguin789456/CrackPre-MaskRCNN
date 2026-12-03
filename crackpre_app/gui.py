@@ -353,7 +353,10 @@ class MainWindow(QMainWindow):
 
         setting = crack_engine.current_backend_setting()
         extra = "" if setting in ("auto", backend) else f"（設定 {setting}，實際退回）"
-        self.model_status.setText(f"模型：就緒　後端 {backend}{extra}")
+        device = crack_engine.loaded_device_name() or "?"
+        if crack_engine.current_device_setting() == "gpu" and device == "cpu":
+            device += "（設定顯卡，但無可用 GPU，退回 CPU）"
+        self.model_status.setText(f"模型：就緒　後端 {backend}　裝置 {device}{extra}")
         self.model_status.setStyleSheet("color:#282;")
 
     def _on_model_failed(self, msg: str) -> None:
@@ -836,12 +839,35 @@ class MainWindow(QMainWindow):
 
         import crack_engine
 
-        before = crack_engine.current_backend_setting()
-        if SettingsDialog(self).exec():
+        before = (crack_engine.current_backend_setting(),
+                  crack_engine.current_device_setting())
+        dlg = SettingsDialog(self)
+        if dlg.exec():
             config.reload_env()
             self._refresh_channels()
-            if crack_engine.current_backend_setting() != before:
+            if dlg.install_plan:
+                self._restart_for_install(dlg.install_plan)
+                return
+            if (crack_engine.current_backend_setting(),
+                    crack_engine.current_device_setting()) != before:
                 self.reload_model()
+
+    def _restart_for_install(self, plan_key: str) -> None:
+        """關掉 CrackPre，讓安裝器在 DLL 解鎖後換掉推論框架再重開。"""
+        from PySide6.QtWidgets import QApplication
+
+        from . import frameworks
+
+        if not self.close():             # 例如 Tello 還在飛、使用者按了取消
+            return
+        main_py = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "main.py")
+        try:
+            frameworks.launch(plan_key, main_py)
+        except OSError as exc:
+            QMessageBox.warning(None, "無法啟動安裝程式", str(exc))
+            return
+        QApplication.quit()
 
     def _on_upload(self) -> None:
         path = self._selected_path()

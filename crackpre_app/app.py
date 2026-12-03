@@ -229,7 +229,35 @@ def _selftest_model(app, frames):
             problems.append(f"{name} 可用={ok_flag} 但選單 enabled={enabled}")
     if dlg.values().get("CRACK_BACKEND") is None:
         problems.append("設定沒有輸出 CRACK_BACKEND")
+
+    # 推論裝置與框架切換
+    for key in crack_engine.DEVICE_CHOICES:
+        if dlg.device_box.findData(key) < 0:
+            problems.append(f"裝置下拉缺少 {key}")
+    if dlg.values().get("CRACK_DEVICE") not in crack_engine.DEVICE_CHOICES:
+        problems.append(f"設定輸出的 CRACK_DEVICE 不對：{dlg.values().get('CRACK_DEVICE')}")
+    from . import frameworks
+    if dlg.framework_box.count() != len(frameworks.build_plans()):
+        problems.append(f"框架下拉項目數不對：{dlg.framework_box.count()}")
+    if dlg.install_plan is not None:
+        problems.append("還沒按安裝就有 install_plan")
     dlg.close()
+
+    # 強制 CPU 時，不管有沒有顯卡都必須跑在 CPU
+    import os
+    saved = os.environ.get("CRACK_DEVICE")
+    os.environ["CRACK_DEVICE"] = "cpu"
+    try:
+        crack_engine.reset_engine()
+        crack_engine.get_engine()
+        if crack_engine.loaded_device_name() != "cpu":
+            problems.append(f"CRACK_DEVICE=cpu 卻跑在 {crack_engine.loaded_device_name()}")
+    finally:
+        if saved is None:
+            os.environ.pop("CRACK_DEVICE", None)
+        else:
+            os.environ["CRACK_DEVICE"] = saved
+        crack_engine.reset_engine()
 
     win.close()
     for p in problems:

@@ -38,6 +38,26 @@ Mask R-CNN R50-FPN（Detectron2 訓練），三個裂縫類別：
 
 用 `CRACK_BACKEND=onnx|torchscript|detectron2|auto` 指定，預設 `auto`。
 
+### 用顯卡推論
+
+`CRACK_DEVICE=auto|gpu|cpu`（設定畫面的「推論裝置」）。`auto` 與 `gpu` 有可用
+顯卡就用，沒有就退回 CPU；`cpu` 強制 CPU。實際裝置顯示在狀態列（`cuda` /
+`directml` / `cpu`）——onnxruntime 的 CUDA EP 缺 DLL 時不會報錯而是默默用 CPU，
+所以看狀態列，不要看設定值。
+
+能不能用顯卡取決於裝的框架版本，設定畫面的「推論框架」可直接切換（關閉程式 →
+另開視窗跑 pip → 自動重開）：
+
+| 方案 | 套件 | 顯卡 |
+|---|---|---|
+| ONNX Runtime CPU | `onnxruntime` | — |
+| ONNX Runtime DirectML | `onnxruntime-directml` | 任何品牌，不必裝 CUDA |
+| ONNX Runtime CUDA | `onnxruntime-gpu[cuda,cudnn]` | NVIDIA |
+| PyTorch CPU | `torch==…+cpu` | — |
+| PyTorch CUDA | `torch==…+cu118/cu126/cu128` | NVIDIA；依驅動支援的 CUDA 版本自動挑 |
+
+命令列：`python -m crackpre_app.frameworks --list`。
+
 前處理（`ResizeShortestEdge`）與後處理（box 還原、28×28 ROI mask 貼回原圖）
 在 `crack_engine.py` 裡用純 numpy／OpenCV 重寫，所以前兩個後端**完全不 import
 detectron2**。這是整個依賴瘦身的關鍵。
@@ -225,6 +245,7 @@ set CRACK_CONTINUOUS_INTERVAL=0.3
 | 變數 | 預設 | 作用 |
 |---|---|---|
 | `CRACK_BACKEND` | `auto` | `onnx` / `torchscript` / `detectron2` |
+| `CRACK_DEVICE` | `auto` | `auto` / `gpu` / `cpu`，見 2「用顯卡推論」 |
 | `CRACK_MIN_SIZE` | `800` | 短邊縮放目標 |
 | `CRACK_MAX_SIZE` | `1333` | 長邊上限 |
 | `CRACK_SCORE_THRESH` | `0.5` | 偵測門檻 |

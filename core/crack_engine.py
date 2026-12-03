@@ -56,6 +56,14 @@ MASK_THRESH = 0.5
 # onnx / torchscript / detectron2 / auto
 BACKEND = os.getenv("CRACK_BACKEND", "auto").lower()
 
+#: 推論裝置設定值 -> 說明。gpu 找不到可用顯卡時會退回 CPU（並在狀態列標明），
+#: 而不是讓模型整個載不起來。
+DEVICE_CHOICES = {
+    "auto": "自動（有顯卡就用顯卡）",
+    "gpu": "顯卡（GPU）",
+    "cpu": "只用 CPU",
+}
+
 ONNX_PATH = os.path.join(OUTPUT_DIR, "model.onnx")
 TS_PATH = os.path.join(OUTPUT_DIR, "model.ts")
 MANIFEST_PATH = os.path.join(OUTPUT_DIR, "model_manifest.json")
@@ -232,6 +240,8 @@ def rescale_boxes(boxes, from_hw, to_hw):
 
 class _BaseBackend:
     name = "base"
+    #: 實際跑在哪裡：cuda / directml / cpu
+    device = "cpu"
 
     def infer(self, bgr):  # pragma: no cover - interface
         raise NotImplementedError
@@ -272,6 +282,7 @@ def _assemble(raw_outputs, order, resized_hw, orig_hw):
     masks = paste_roi_masks(roi_masks, boxes, orig_hw[0], orig_hw[1])
     return Detections(boxes=boxes, scores=scores, classes=classes, masks=masks)
 
+
 def _preload_vc_runtime():
     """import onnxruntime 之前先載入系統的 VC++ 執行階段。
 
@@ -305,16 +316,36 @@ class OnnxBackend(_BaseBackend):
         _preload_vc_runtime()
         import onnxruntime as ort
 
-        providers = []
         available = ort.get_available_providers()
-        for p in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"):
-            if p in available:
-                providers.append(p)
+        want_gpu = current_device_setting() != "cpu"
+        providers = []
+        if want_gpu:
+            providers = [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider")
+                         if p in available]
+        providers.append("CPUExecutionProvider")
+
+        if "CUDAExecutionProvider" in providers and hasattr(ort, "preload_dlls"):
+            # onnxruntime-gpu[cuda,cudnn] 把 CUDA / cuDNN 裝成 pip 套件，
+            # 要先 preload 才找得到；系統自己裝了 CUDA Toolkit 時這步沒有作用。
+            try:
+                ort.preload_dlls()
+            except Exception as exc:  # noqa: BLE001
+                _log(f"preload_dlls 失敗（改靠系統 CUDA）: {exc}")
+
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if "DmlExecutionProvider" in providers:
+            # DirectML EP 的硬性要求，不關掉會在建立 session 時報錯
+            opts.enable_mem_pattern = False
+            opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         self.session = ort.InferenceSession(path, sess_options=opts, providers=providers)
         self.input_name = self.session.get_inputs()[0].name
         self.order = _load_manifest()["outputs"]
+        # CUDA EP 缺 DLL 時 onnxruntime 不會丟例外，只會默默退回 CPU，
+        # 所以實際裝置要看 session 最後註冊了誰，不能看我們要了什麼。
+        first = self.session.get_providers()[0]
+        self.device = {"CUDAExecutionProvider": "cuda",
+                       "DmlExecutionProvider": "directml"}.get(first, "cpu")
         _log(f"onnxruntime providers={self.session.get_providers()}")
 
     def infer(self, bgr):
@@ -341,7 +372,7 @@ class TorchScriptBackend(_BaseBackend):
         import torchvision  # noqa: F401
 
         self.torch = torch
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = _torch_device(torch)
         self.model = torch.jit.load(path, map_location=self.device)
         self.model.eval()
         self.order = _load_manifest()["outputs"]
@@ -379,7 +410,7 @@ class Detectron2Backend(_BaseBackend):
         cfg.MODEL.ROI_HEADS.SCORE_THRESH_TEST = SCORE_THRESH
         cfg.INPUT.MIN_SIZE_TEST = MIN_SIZE_TEST
         cfg.INPUT.MAX_SIZE_TEST = MAX_SIZE_TEST
-        cfg.MODEL.DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+        cfg.MODEL.DEVICE = self.device = _torch_device(torch)
         self.torch = torch
         self.predictor = DefaultPredictor(cfg)
         _log(f"detectron2 device={cfg.MODEL.DEVICE}")
@@ -419,6 +450,23 @@ BACKEND_FILES = {
 def current_backend_setting() -> str:
     """目前設定的後端。每次讀環境變數，這樣設定改完不用重開程式。"""
     return os.getenv("CRACK_BACKEND", "auto").lower() or "auto"
+
+
+def current_device_setting() -> str:
+    """目前設定的推論裝置：auto / gpu / cpu。不認得的值當 auto。"""
+    val = os.getenv("CRACK_DEVICE", "auto").lower() or "auto"
+    return val if val in DEVICE_CHOICES else "auto"
+
+
+def _torch_device(torch) -> str:
+    if current_device_setting() == "cpu" or not torch.cuda.is_available():
+        return "cpu"
+    return "cuda"
+
+
+def loaded_device_name():
+    """已載入的模型實際跑在哪（cuda / directml / cpu）；還沒載入回 None。"""
+    return _engine.backend.device if _engine is not None else None
 
 
 def available_backends() -> dict:
@@ -476,7 +524,7 @@ class CrackEngine:
         t0 = time.perf_counter()
         self.backend = _build_backend()
         self._lock = threading.Lock()
-        _log(f"後端 {self.backend.name} 載入完成，耗時 {time.perf_counter() - t0:.2f}s")
+        _log(f"後端 {self.backend.name}（{self.backend.device}）載入完成，耗時 {time.perf_counter() - t0:.2f}s")
         self._warmup()
 
     def _warmup(self):
