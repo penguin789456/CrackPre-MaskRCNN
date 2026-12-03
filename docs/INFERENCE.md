@@ -32,7 +32,7 @@ Mask R-CNN R50-FPN（Detectron2 訓練），三個裂縫類別：
 
 | 後端 | 需要 | 大小 | 狀態 |
 |---|---|---|---|
-| `onnx` | `onnxruntime` | ~250 MB | **未做精度回歸** |
+| `onnx` | `onnxruntime` | ~250 MB | 已驗證，與 torchscript 相符（見 4） |
 | `torchscript` | `torch` + `torchvision` | ~2.5 GB | 已驗證，逐位元相符 |
 | `detectron2` | `torch` + `detectron2` + 編譯器 | ~6 GB | 原始路徑，fallback |
 
@@ -88,6 +88,19 @@ python tools\export_slim_model.py --format both
 
 匯出完就可以離開這個環境，之後都不再需要 detectron2。
 
+### 3-4　只有 model.ts 時：直接轉 ONNX（不需要 detectron2）
+
+`model.ts` 本身就是同一次 tracing 的產物，從它轉 ONNX 是等價的，只需要部署端的
+torch + torchvision，再加上轉檔用的 `onnx`（執行期不需要）：
+
+```bat
+pip install onnx==1.18.0
+python tools\convert_ts_to_onnx.py
+python tools\compare_legacy.py --backend onnx --reference torchscript --save-diff
+```
+
+轉檔時會拿一張圖做冒煙比對；第三行才是正式的跨解析度回歸。
+
 ---
 
 ## 4. 驗證
@@ -118,7 +131,23 @@ TorchScript 後端，80 張真實影像（RTSP 720p、TELLO、WINDOWSCATCH 三�
 逐位元相同。這同時回答了 tracing 泛化的疑慮 —— 在 720p 上 trace 的圖換到其他
 解析度仍然正確。
 
-**ONNX 後端還沒跑過這個回歸。** 匯出流程可行，但要上線請先自己驗一次。
+ONNX 後端（由 `model.ts` 以 `convert_ts_to_onnx.py` 轉出，opset 16），以
+TorchScript 為基準，84 張真實影像（RTSP 1280×720、TELLO 960×720、WINDOWSCATCH
+2576×1416；其中 50 張共 127 處偵測）：
+
+```
+最大 score 差 : 0.00000   最大 box 差 : 0.000 px
+最小 mask IoU : 0.9998    偵測數不符 : 0 張
+延遲 p50      : torchscript 6842 ms -> onnx 5642 ms（CPU）
+判定：通過。
+```
+
+mask IoU 0.9998 是 28×28 ROI mask 在 0.5 門檻附近的浮點差，不影響判讀。
+
+**Windows + Anaconda 的坑**：從 Anaconda Python 建的 venv，`import onnxruntime`
+會因為 python.exe 旁的舊版 `msvcp140.dll`（14.29）失敗（WinError 1114），
+`auto` 會默默退回 torchscript。`crack_engine._preload_vc_runtime()` 會先載入
+System32 的新版；打包時也要確認帶進去的 `msvcp140.dll` ≥ 14.4x。
 
 ---
 

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -271,6 +272,29 @@ def _assemble(raw_outputs, order, resized_hw, orig_hw):
     masks = paste_roi_masks(roi_masks, boxes, orig_hw[0], orig_hw[1])
     return Detections(boxes=boxes, scores=scores, classes=classes, masks=masks)
 
+def _preload_vc_runtime():
+    """import onnxruntime 之前先載入系統的 VC++ 執行階段。
+
+    Windows 找 DLL 時 python.exe 所在目錄優先。Anaconda 的 Python（含從它建的
+    venv）在那裡放了舊版 msvcp140.dll（14.29），onnxruntime 1.22 需要 14.4x 以上，
+    結果是 "DLL load failed ... 動態連結程式庫 (DLL) 初始化例程失敗"，
+    auto 模式就默默退回 torchscript。先用完整路徑載入 System32 的版本，之後
+    onnxruntime 依名稱找 msvcp140.dll 時拿到的就是已載入的這份。
+    必須在任何會載入 msvcp140 的套件（torch 等）之前呼叫才有效。
+    """
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    sysdir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+    for name in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+        path = os.path.join(sysdir, name)
+        if os.path.exists(path):
+            try:
+                ctypes.WinDLL(path)
+            except OSError:
+                pass
+
 
 class OnnxBackend(_BaseBackend):
     """最輕的後端：只需要 onnxruntime + numpy + opencv。"""
@@ -278,6 +302,7 @@ class OnnxBackend(_BaseBackend):
     name = "onnx"
 
     def __init__(self, path=ONNX_PATH):
+        _preload_vc_runtime()
         import onnxruntime as ort
 
         providers = []
@@ -405,6 +430,7 @@ def available_backends() -> dict:
             continue
         try:
             if name == "onnx":
+                _preload_vc_runtime()
                 import onnxruntime  # noqa: F401
             elif name == "torchscript":
                 import torch  # noqa: F401

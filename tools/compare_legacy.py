@@ -139,6 +139,10 @@ def main():
     parser.add_argument("--min-iou", type=float, default=0.95)
     parser.add_argument("--save-diff", action="store_true",
                         help="把有差異的影像並排存到 raw/_diff/")
+    parser.add_argument("--reference", choices=["detectron2", "torchscript"],
+                        default="detectron2",
+                        help="比對基準。沒有 detectron2 的環境用 torchscript"
+                             "（已驗證與 detectron2 逐位元相同），例如驗 ONNX")
     args = parser.parse_args()
 
     if args.backend:
@@ -150,14 +154,27 @@ def main():
         raise SystemExit(f"{args.root}/ 底下找不到影像")
     print(f"比對 {len(images)} 張影像\n")
 
-    print("建立舊路徑 predictor（detectron2）…")
-    try:
-        legacy = build_legacy_predictor()
-    except ImportError as exc:
-        raise SystemExit(f"需要 detectron2 才能做精度回歸：{exc}")
-
+    # 受測後端先建：ONNX 要在 torch 載入前先載入新版 VC++ 執行階段
     engine = ce.get_engine()
-    print(f"新後端：{engine.backend.name}\n")
+    print(f"新後端：{engine.backend.name}")
+
+    if args.reference == "torchscript":
+        print("基準：TorchScript 後端")
+        ts = ce.TorchScriptBackend()
+
+        def legacy_infer(_predictor, bgr):     # noqa: F811 - 換掉基準
+            d = ts.infer(bgr)
+            return d.boxes, d.scores, d.classes, d.masks
+
+        legacy = None
+    else:
+        print("建立舊路徑 predictor（detectron2）…")
+        try:
+            legacy = build_legacy_predictor()
+        except ImportError as exc:
+            raise SystemExit(f"需要 detectron2 才能做精度回歸：{exc}")
+        legacy_infer = globals()["legacy_infer"]
+    print()
 
     worst = {"count": 0, "score": 0.0, "box": 0.0, "iou": 1.0}
     failures = []
