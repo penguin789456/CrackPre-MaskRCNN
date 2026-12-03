@@ -49,6 +49,10 @@ pip install torch==2.7.0 torchvision==0.22.0
 > `torchvision` 不能省。模型裡有 `torchvision::nms`，少了它載入會噴
 > `Unknown builtin op: torchvision::nms`。
 
+這樣裝的是 **CPU 版**，任何電腦都能跑。想用顯卡加速，先照這個步驟裝好、
+能執行之後，再到 App 的「設定 → 推論框架」換成 GPU 版就好，不用自己下 pip 指令
+（見下方〈[用顯卡推論](#用顯卡推論)〉）。
+
 ---
 
 ## 步驟 3：下載模型
@@ -245,6 +249,54 @@ python tools\make_test_video.py
 > Tello，真機的起飛／降落反應還沒實測。第一次實飛請在空曠處、把速度調低、
 > 隨時準備按 `L`。
 
+### 用顯卡推論
+
+CPU 上一張約 3 秒；用顯卡可以快很多。全部在 App 右上角「**設定**」裡完成：
+
+**1. 推論框架 —— 先裝 GPU 版**
+
+「推論框架」區塊會顯示目前裝的版本與偵測到的顯示卡。從下拉選一個，按
+「**安裝並重新啟動**」：CrackPre 會先關閉，另開一個視窗跑 pip，裝完自動重新開啟。
+
+| 方案 | 適用 | 下載量 | 搭配的推論引擎 |
+|---|---|---|---|
+| ONNX Runtime — DirectML | **任何品牌顯卡**（NVIDIA / AMD / Intel），不必裝 CUDA | 小 | `onnx` |
+| ONNX Runtime — CUDA | NVIDIA | 約 1 GB | `onnx` |
+| PyTorch — CUDA | NVIDIA | 約 3 GB | `torchscript` |
+| ONNX Runtime / PyTorch — CPU | 換回 CPU 版 | | |
+
+- 這台不能用的方案會反灰並寫出原因（例如沒有 NVIDIA 顯卡、驅動太舊）。
+- PyTorch CUDA 版會依顯卡驅動支援的 CUDA 版本自動挑（cu118 / cu126 / cu128）。
+  驅動太舊就先到 NVIDIA 官網更新驅動。
+- onnxruntime 的三種版本只能擇一，切換時會自動移除另外兩種。
+
+**2. 推論引擎 —— 選跟框架對應的那個**
+
+ONNX Runtime 方案要用 `onnx` 引擎，而 `onnx` 引擎需要 `models\model.onnx`。
+步驟 3 只下載了 `model.ts`，用它轉一份即可（不需要 detectron2）：
+
+```bat
+pip install onnx==1.18.0
+python tools\convert_ts_to_onnx.py
+```
+
+推論引擎選「自動」時會優先用 `onnx`；選 `torchscript` 就要搭 PyTorch CUDA 版。
+
+**3. 推論裝置 —— 自動 / 顯卡 / 只用 CPU**
+
+- **自動**（預設）：有可用顯卡就用，沒有就用 CPU。
+- **顯卡**：同上，但顯卡不能用時狀態列會明確標示「退回 CPU」。
+- **只用 CPU**：裝了 GPU 版也強制 CPU，方便比較速度或顯卡有問題時退回。
+
+改完按「Save」，模型會自動重新載入（要先「停止影像」）。
+
+**確認有沒有真的在用顯卡**：看主畫面下方狀態列，例如
+`模型：就緒　後端 onnx　裝置 directml`。裝置是 `cuda` 或 `directml` 才是在用顯卡；
+`cpu` 就是沒用到。
+
+> 顯示記憶體 2 GB 以下的入門顯卡（例如 MX 系列）跑 Mask R-CNN 可能不夠，
+> 載入時會退回 CPU。命令列查看各方案狀態：`python -m crackpre_app.frameworks --list`。
+
 ---
 
 ## 疑難排解
@@ -264,6 +316,24 @@ UDP 8889 被占用 —— 通常是另一個 CrackPre 還開著。
 
 **Drive 下載回來是很小的 HTML 檔**
 你抓到病毒掃描確認頁了。改用 `gdown`（見步驟 3）。
+
+**設定選了顯卡，狀態列還是顯示 `裝置 cpu`**
+依序檢查：(1)「推論框架」裝的是不是 GPU 版（顯示「（目前）」的那一項）；
+(2) 推論引擎跟框架對不對得上 —— ONNX Runtime GPU 版要配 `onnx` 引擎，
+PyTorch CUDA 版要配 `torchscript`；(3) 用 `onnx` 時 `models\model.onnx` 存在嗎；
+(4) 顯示記憶體是否不足。啟動主控台的 `[crack_engine]` 訊息會寫出實際的
+providers / device 與失敗原因。
+
+**「安裝並重新啟動」後安裝視窗顯示失敗**
+視窗會停在 pip 的錯誤訊息，看完按 Enter 關閉。常見原因是網路中斷或磁碟空間不足
+（PyTorch CUDA 版約 3 GB）。失敗時原本的框架可能已被移除，重新選一個方案再裝一次即可。
+打包成執行檔的版本不能切換框架，按鈕會反灰。
+
+**ONNX 引擎載不起來，`WinError 1114` / DLL 初始化失敗**
+用 Anaconda 的 Python 建 venv 時，python.exe 旁的舊版 `msvcp140.dll` 會擋住
+onnxruntime。App 會自動處理（先載入 System32 的新版）；若自己寫程式
+`import onnxruntime` 碰到這個錯誤，改用 python.org 的 Python 建 venv，
+或在 import onnxruntime 之前先呼叫 `crack_engine._preload_vc_runtime()`。
 
 **「上傳到 LINE」失敗**
 按 App 裡的「設定」→「測試連線」，會告訴你是 ImgBB 金鑰的問題還是 LINE 的問題。
