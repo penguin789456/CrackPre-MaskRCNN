@@ -79,6 +79,43 @@ def nvidia_gpu():
     return name[0].strip(), float(m.group(1))
 
 
+def nvidia_vram_mb():
+    """第一張 NVIDIA 顯卡的顯示記憶體（MB）；查不到回 None。"""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run(
+            [exe, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=_NO_WINDOW).stdout.strip().splitlines()
+        return int(out[0]) if out else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+#: 實測 model_gpu.ts 在 1333×750 輸入的顯示記憶體峰值約 410 MB（MX330 2 GB 可跑，
+#: 比 CPU 快約 2.9 倍）。留給桌面與 CUDA context 的餘裕後取 1.5 GB。
+MIN_VRAM_MB_FOR_CUDA = 1536
+
+
+def recommend_torch(plans=None):
+    """依這台電腦的硬體推薦 PyTorch 方案，回傳 (plan key, 理由)。"""
+    plans = {p.key: p for p in (plans or build_plans())}
+    cuda = plans.get("torch-cuda")
+    gpu = nvidia_gpu()
+    if gpu is None:
+        return "torch-cpu", "沒有偵測到 NVIDIA 顯示卡，用 CPU 版即可。"
+    if cuda is None or not cuda.ok:
+        return "torch-cpu", f"{gpu[0]}：{cuda.reason if cuda else '無法使用 CUDA'}。"
+    vram = nvidia_vram_mb()
+    if vram is not None and vram < MIN_VRAM_MB_FOR_CUDA:
+        return "torch-cpu", (
+            f"{gpu[0]} 只有 {vram / 1024:.1f} GB 顯示記憶體，跑這個模型很可能不夠，"
+            "CUDA 版下載約 3 GB 卻可能用不上，建議先用 CPU 版。")
+    return "torch-cuda", f"偵測到 {gpu[0]}，CUDA 版推論會快很多。"
+
+
 def torch_cuda_tag(driver_cuda: float):
     """依驅動能跑的 CUDA 版本挑 PyTorch wheel；驅動太舊回 None。
 
@@ -178,11 +215,12 @@ def _console_python() -> str:
 def launch(plan_key: str, relaunch_script: str) -> None:
     """開新主控台跑安裝器。呼叫端之後要自己結束主程式，安裝器才會開始。"""
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    subprocess.Popen(
-        [_console_python(), "-m", "crackpre_app.frameworks",
-         "--plan", plan_key, "--wait-pid", str(os.getpid()),
-         "--relaunch", relaunch_script],
-        cwd=root, creationflags=_NEW_CONSOLE, close_fds=True)
+    cmd = [_console_python(), "-m", "crackpre_app.frameworks",
+           "--plan", plan_key, "--wait-pid", str(os.getpid()),
+           "--relaunch", relaunch_script]
+    if os.path.basename(sys.executable).lower() == "pythonw.exe":
+        cmd.append("--gui")              # 目前是無主控台執行，重開也一樣
+    subprocess.Popen(cmd, cwd=root, creationflags=_NEW_CONSOLE, close_fds=True)
 
 
 # --------------------------------------------------------------------------
@@ -222,6 +260,8 @@ def _run_installer(args) -> int:
 
     for step in plan.steps:
         cmd = [sys.executable, "-m", "pip", *step]
+        if step[0] == "install":
+            cmd.append("--no-warn-script-location")   # 內嵌 Python 的 Scripts 不在 PATH，正常
         print("\n> " + " ".join(cmd[1:]), flush=True)
         if subprocess.call(cmd) != 0:
             print("\n安裝失敗，請看上方 pip 訊息。")
@@ -230,9 +270,15 @@ def _run_installer(args) -> int:
     print("\n安裝完成。")
     if args.relaunch:
         print("重新開啟 CrackPre…")
-        subprocess.Popen([sys.executable, args.relaunch],
-                         cwd=os.path.dirname(os.path.abspath(args.relaunch)),
-                         creationflags=_NEW_CONSOLE, close_fds=True)
+        # 安裝版的捷徑是用 pythonw 開（沒有主控台），重開也照辦；原始碼版沒有
+        # pythonw 時退回 python 並給它自己的主控台。
+        gui_py = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        if os.path.exists(gui_py) and args.gui:
+            cmd, flags = [gui_py, args.relaunch], 0
+        else:
+            cmd, flags = [sys.executable, args.relaunch], _NEW_CONSOLE
+        subprocess.Popen(cmd, cwd=os.path.dirname(os.path.abspath(args.relaunch)),
+                         creationflags=flags, close_fds=True)
     return 0
 
 
@@ -241,6 +287,7 @@ def main(argv=None) -> int:
     ap.add_argument("--plan", help="要安裝的方案 key")
     ap.add_argument("--wait-pid", type=int, default=0)
     ap.add_argument("--relaunch", default="")
+    ap.add_argument("--gui", action="store_true", help="用 pythonw 重開（不開主控台）")
     ap.add_argument("--list", action="store_true", help="列出方案與目前安裝狀態")
     args = ap.parse_args(argv)
 

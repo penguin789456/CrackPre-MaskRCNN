@@ -44,8 +44,7 @@ def resource_path(rel: str) -> Path:
 
 
 def env_path() -> Path:
-    return Path(backend_settings.ENV_PATH) if backend_settings.ENV_PATH else \
-        _REPO_ROOT / ".env"
+    return Path(backend_settings.ENV_PATH or backend_settings.DEFAULT_ENV_PATH)
 
 
 # --- 直接轉發到既有 settings.py，避免兩套設定各說各話 -----------------------

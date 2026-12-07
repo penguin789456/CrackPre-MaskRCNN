@@ -65,7 +65,8 @@ DEVICE_CHOICES = {
 }
 
 ONNX_PATH = os.path.join(OUTPUT_DIR, "model.onnx")
-TS_PATH = os.path.join(OUTPUT_DIR, "model.ts")
+TS_PATH = os.path.join(OUTPUT_DIR, "model.ts")          # CPU 上 trace 的版本
+TS_GPU_PATH = os.path.join(OUTPUT_DIR, "model_gpu.ts")  # CUDA 上 trace 的版本
 MANIFEST_PATH = os.path.join(OUTPUT_DIR, "model_manifest.json")
 D2_WEIGHTS = os.path.join(OUTPUT_DIR, "model_final.pth")
 
@@ -371,12 +372,33 @@ class TorchScriptBackend(_BaseBackend):
         # 而它會連帶 import torchvision——在乾淨的部署環境就會炸。
         import torchvision  # noqa: F401
 
+        # 關掉 TorchScript profiling executor：它預設在第 2 次執行做分析＋最佳化，
+        # 每遇到新的輸入尺寸又重來一次，實測單次 2~3.7 秒；Mask R-CNN 每張圖的
+        # 偵測數量不同，這個最佳化幾乎沒效果。關掉後穩定每張約 120-180ms（RTX 3060），結果相同。
+        torch._C._jit_set_profiling_executor(False)
+        torch._C._jit_set_profiling_mode(False)
+
         self.torch = torch
         self.device = _torch_device(torch)
-        self.model = torch.jit.load(path, map_location=self.device)
+        # CPU 與 GPU 各用自己 trace 出來的模型。tracing 會把建立張量時的裝置
+        # 寫死在圖裡（anchor、zeros 之類），CPU 版用 map_location="cuda" 搬上
+        # GPU 只搬得動權重，圖裡的常數仍在 CPU，推論時會裝置不一致。
+        # GPU 版反過來：權重已在 cuda、圖裡的尺寸常數必須留在 CPU，
+        # 所以載入時不能加 map_location="cuda"（會把它們一起搬走）。
+        if self.device == "cuda" and not os.path.exists(TS_GPU_PATH):
+            _log(f"找不到 GPU 版模型 {os.path.basename(TS_GPU_PATH)}，改用 CPU")
+            self.device = "cpu"
+        if self.device == "cuda":
+            path = TS_GPU_PATH
+            self.model = torch.jit.load(path)          # 本來就在 cuda 上，不加 map_location
+        else:
+            if not os.path.exists(path):
+                raise FileNotFoundError(
+                    f"{path}（只有 GPU 版模型，但目前用 CPU；請下載 CPU 版 model.ts）")
+            self.model = torch.jit.load(path, map_location="cpu")
         self.model.eval()
         self.order = _load_manifest()["outputs"]
-        _log(f"torchscript device={self.device}")
+        _log(f"torchscript device={self.device} model={os.path.basename(path)}")
 
     def infer(self, bgr):
         torch = self.torch
@@ -442,7 +464,7 @@ _engine_lock = threading.Lock()
 #: 後端名稱 -> (模型檔, 說明)
 BACKEND_FILES = {
     "onnx": (ONNX_PATH, "onnxruntime，最輕量"),
-    "torchscript": (TS_PATH, "torch + torchvision"),
+    "torchscript": (TS_PATH, "torch + torchvision（GPU 另用 model_gpu.ts）"),
     "detectron2": (D2_WEIGHTS, "torch + detectron2，最重"),
 }
 
@@ -456,6 +478,11 @@ def current_device_setting() -> str:
     """目前設定的推論裝置：auto / gpu / cpu。不認得的值當 auto。"""
     val = os.getenv("CRACK_DEVICE", "auto").lower() or "auto"
     return val if val in DEVICE_CHOICES else "auto"
+
+
+def _ts_model_present() -> bool:
+    """CPU 版或 GPU 版 TorchScript 模型至少有一個。"""
+    return os.path.exists(TS_PATH) or os.path.exists(TS_GPU_PATH)
 
 
 def _torch_device(torch) -> str:
@@ -473,7 +500,8 @@ def available_backends() -> dict:
     """回傳 {後端名: (是否可用, 原因)}。給設定畫面標示哪些選得動。"""
     result = {}
     for name, (path, _desc) in BACKEND_FILES.items():
-        if not os.path.exists(path):
+        present = _ts_model_present() if name == "torchscript" else os.path.exists(path)
+        if not present:
             result[name] = (False, f"找不到 {os.path.basename(path)}")
             continue
         try:
@@ -506,7 +534,7 @@ def _build_backend():
                     raise FileNotFoundError(ONNX_PATH)
                 return OnnxBackend()
             if name == "torchscript":
-                if not os.path.exists(TS_PATH):
+                if not _ts_model_present():
                     raise FileNotFoundError(TS_PATH)
                 return TorchScriptBackend()
             if name == "detectron2":
@@ -516,7 +544,43 @@ def _build_backend():
         except Exception as exc:  # noqa: BLE001 - 後端不可用就換下一個
             errors.append(f"{name}: {type(exc).__name__}: {exc}")
             _log(f"後端 {name} 不可用 -> {type(exc).__name__}: {exc}")
-    raise RuntimeError("沒有可用的推論後端。\n" + "\n".join(errors))
+    raise RuntimeError(_no_backend_hint() + "\n" + "\n".join(errors))
+
+
+def _module_present(name: str) -> bool:
+    """只查套件在不在，不真的 import（import torch 要好幾秒還會載入 DLL）。"""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def torch_needed() -> bool:
+    """模型只能靠 PyTorch 跑、但還沒裝 PyTorch。啟動時用來決定要不要推薦安裝。
+
+    預設安裝不含 torch，模型是 model.ts，所以第一次開啟時通常會是 True。
+    有可用的 model.onnx（且裝了 onnxruntime）就不需要 torch。
+    """
+    if os.path.exists(ONNX_PATH) and _module_present("onnxruntime"):
+        return False
+    if not _ts_model_present():
+        return False
+    return not (_module_present("torch") and _module_present("torchvision"))
+
+
+def _no_backend_hint() -> str:
+    """把「為什麼沒有後端可用」翻成使用者下一步該做什麼。
+
+    預設安裝不含 torch，所以最常見的情況是：手上只有 model.ts、沒有 model.onnx。
+    """
+    if torch_needed():
+        return ("沒有可用的推論後端：還沒安裝 PyTorch。"
+                "請到「設定 → 推論框架」安裝 PyTorch（重新開啟 App 也會再提示）。")
+    if not any(os.path.exists(p) for p, _ in BACKEND_FILES.values()):
+        return "沒有可用的推論後端：models\\ 裡找不到模型檔（model.onnx 或 model.ts）。"
+    return "沒有可用的推論後端。"
 
 
 class CrackEngine:

@@ -14,6 +14,15 @@ _BACKEND = os.path.join(_ROOT, "core")
 if _BACKEND not in sys.path:
     sys.path.insert(0, _BACKEND)
 
+# pythonw（安裝版捷徑）沒有主控台：sys.stdout / stderr 是 None，有些套件直接
+# .write() 會當掉，訊息也全部消失。改寫到使用者資料夾的 log，出問題才查得到。
+if sys.stdout is None or sys.stderr is None:
+    _log_dir = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "CrackPre")
+    os.makedirs(_log_dir, exist_ok=True)
+    _log = open(os.path.join(_log_dir, "crackpre.log"), "w", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stdout or _log
+    sys.stderr = sys.stderr or _log
+
 from crackpre_app.app import main  # noqa: E402  必須在 sys.path 設好之後
 
 if __name__ == "__main__":

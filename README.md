@@ -1,4 +1,4 @@
-# CrackPre 3.7.0 — 使用說明
+# CrackPre 3.7.1 — 使用說明
 
 用 Mask R-CNN 偵測混凝土裂縫。支援 Tello EDU、RTSP 串流、本機影片與既有圖片，
 結果可手動推播到 LINE。
@@ -43,36 +43,42 @@ python -m venv .venv
 .venv\Scripts\activate
 python -m pip install --upgrade pip
 pip install -r requirements\requirements-runtime.txt
-pip install torch==2.7.0 torchvision==0.22.0
 ```
 
-> `torchvision` 不能省。模型裡有 `torchvision::nms`，少了它載入會噴
-> `Unknown builtin op: torchvision::nms`。
+**這一步不裝 PyTorch。** 該裝 CPU 版（約 300 MB）還是顯卡版（約 3 GB）要看你的電腦，
+所以交給 App 判斷：第一次執行（步驟 6）時會跳出「需要安裝 PyTorch」，依顯示卡與
+顯示記憶體**推薦一個版本**，按下去就會自動下載安裝並重新開啟，不必自己下 pip 指令。
 
-這樣裝的是 **CPU 版**，任何電腦都能跑。想用顯卡加速，先照這個步驟裝好、
-能執行之後，再到 App 的「設定 → 推論框架」換成 GPU 版就好，不用自己下 pip 指令
-（見下方〈[用顯卡推論](#用顯卡推論)〉）。
+之後想換版本，到「設定 → 推論框架」（見下方〈[用顯卡推論](#用顯卡推論)〉）。
 
 ---
 
 ## 步驟 3：下載模型
 
-模型檔 169 MB，超過 GitHub 單檔上限，所以不在 repo 裡，要另外下載。
+**可以跳過 —— App 第一次開啟時會自動下載**（顯示進度、可取消，下載完驗證 SHA-256）。
 
-**[⬇ model.ts](https://drive.google.com/file/d/1UDN8GwKFVPjjGAHShXcWFHHe4ugDRzpe/view?usp=sharing)**　放到 `models\model.ts`
+模型每份約 169 MB，超過 GitHub 單檔上限，所以不在 repo 裡。CPU 與 GPU **各有一份**，
+因為 TorchScript 會把 trace 時的裝置寫死在模型裡，CPU 版不能直接搬到顯卡上跑：
 
-或用 `gdown` 直接抓（Drive 對大檔會插一個病毒掃描確認頁，`curl`／`wget`
-會抓到那頁的 HTML 而不是檔案，`gdown` 會自動處理）：
+| 檔案 | 用途 | App 何時下載 |
+|---|---|---|
+| [model.ts](https://drive.google.com/file/d/1UDN8GwKFVPjjGAHShXcWFHHe4ugDRzpe/view?usp=sharing) | CPU 推論（也是顯卡不能用時的退路） | 第一次開啟、沒有任何模型時 |
+| [model_gpu.ts](https://drive.google.com/file/d/1Rc_mWV4dZCoL5L3DB2XusO0EbYTV-sni/view?usp=sharing) | NVIDIA 顯卡推論 | 裝了 PyTorch CUDA 版之後開啟時 |
+
+想手動下載的話放到 `models\` 底下，檔名照上表。用 `gdown` 抓（Drive 對大檔會插一個
+病毒掃描確認頁，`curl`／`wget` 會抓到那頁的 HTML 而不是檔案）：
 
 ```bat
 pip install gdown
 gdown 1UDN8GwKFVPjjGAHShXcWFHHe4ugDRzpe -O models\model.ts
+gdown 1Rc_mWV4dZCoL5L3DB2XusO0EbYTV-sni -O models\model_gpu.ts
 ```
 
 放好之後 `models\` 應該長這樣：
 
 ```
-models\model.ts               169 MB  （剛下載的）
+models\model.ts               169 MB
+models\model_gpu.ts           169 MB  （只有用 NVIDIA 顯卡才需要）
 models\model_manifest.json    368 B   （repo 裡已經有，不用下載）
 ```
 
@@ -125,7 +131,8 @@ SKIP  整組 .env 檢查　（尚未建立 .env，見 README 步驟 4；不影�
 全部通過（1 項略過：整組 .env 檢查）。
 ```
 
-模型放好之後再跑這個，會實際載入模型並測試兩種模式：
+模型放好、而且已經照步驟 6 第一次開啟時裝好 PyTorch 之後，再跑這個，
+會實際載入模型並測試兩種模式：
 
 ```bat
 python main.py --selftest
@@ -147,6 +154,18 @@ python main.py
 | 🎥 **連續模式** | 接 Tello / RTSP / 影片，**處理不完的舊畫面會丟掉** | 現場即時巡檢 |
 
 兩者丟不丟畫面的行為相反，所以做成啟動時詢問，而不是容易誤按的開關。
+
+**第一次開啟**會接著跳出「需要安裝 PyTorch」，並依你的電腦推薦版本：
+
+| 你的電腦 | 推薦 |
+|---|---|
+| 沒有 NVIDIA 顯示卡 | PyTorch CPU 版（約 300 MB） |
+| NVIDIA 顯示卡，顯示記憶體 ≥ 1.5 GB | PyTorch CUDA 版（約 3 GB），依驅動自動挑 cu118 / cu126 / cu128 |
+| NVIDIA 顯示卡但記憶體太小或驅動太舊 | CPU 版（原因會寫在視窗裡；仍可自己選 CUDA 版） |
+
+按推薦的那個鈕：CrackPre 會關閉，另開視窗下載安裝，完成後自動重新開啟。
+裝的是 CUDA 版的話，重開後會再詢問下載 GPU 版模型 `model_gpu.ts`。
+按「稍後」可以先進去看看，但沒裝 PyTorch 前無法辨識；下次開啟會再問。
 
 ---
 
@@ -272,15 +291,17 @@ CPU 上一張約 3 秒；用顯卡可以快很多。全部在 App 右上角「**
 
 **2. 推論引擎 —— 選跟框架對應的那個**
 
-ONNX Runtime 方案要用 `onnx` 引擎，而 `onnx` 引擎需要 `models\model.onnx`。
-步驟 3 只下載了 `model.ts`，用它轉一份即可（不需要 detectron2）：
+PyTorch 方案配 `torchscript` 引擎：CPU 用 `model.ts`、NVIDIA 顯卡用 `model_gpu.ts`
+（裝好 CUDA 版重開時 App 會詢問下載）。沒有 `model_gpu.ts` 時會用 `model.ts` 跑在 CPU，
+狀態列會顯示 `裝置 cpu`。ONNX Runtime 方案要配
+`onnx` 引擎，需要 `models\model.onnx`，用 `model.ts` 轉一份即可（需要已裝 PyTorch）：
 
 ```bat
 pip install onnx==1.18.0
 python tools\convert_ts_to_onnx.py
 ```
 
-推論引擎選「自動」時會優先用 `onnx`；選 `torchscript` 就要搭 PyTorch CUDA 版。
+推論引擎選「自動」時會優先用 `onnx`，沒有 `model.onnx` 就用 `torchscript`。
 
 **3. 推論裝置 —— 自動 / 顯卡 / 只用 CPU**
 
@@ -294,15 +315,19 @@ python tools\convert_ts_to_onnx.py
 `模型：就緒　後端 onnx　裝置 directml`。裝置是 `cuda` 或 `directml` 才是在用顯卡；
 `cpu` 就是沒用到。
 
-> 顯示記憶體 2 GB 以下的入門顯卡（例如 MX 系列）跑 Mask R-CNN 可能不夠，
-> 載入時會退回 CPU。命令列查看各方案狀態：`python -m crackpre_app.frameworks --list`。
+> 實測入門的 GeForce MX330（2 GB）用 PyTorch CUDA 版 + `model_gpu.ts`：結果與 CPU 完全相同，
+> 每張 1.3 秒（CPU 3.7 秒），顯示記憶體峰值約 410 MB。
+> 命令列查看各方案狀態：`python -m crackpre_app.frameworks --list`。
 
 ---
 
 ## 疑難排解
 
 **`RuntimeError: 沒有可用的推論後端`**
-`models\` 裡沒有 `model.ts`。回到步驟 3。錯誤訊息會列出它找過哪些路徑。
+錯誤訊息第一行會說明缺什麼：
+- 「還沒安裝 PyTorch」—— 第一次開啟時按了「稍後」。重開 App 會再推薦一次，
+  或到「設定 → 推論框架」安裝。
+- 「找不到模型檔」—— `models\` 裡沒有 `model.ts`，回到步驟 3。
 
 **`Unknown builtin op: torchvision::nms`**
 裝了 torch 但沒裝 torchvision。`pip install torchvision==0.22.0`。
@@ -320,9 +345,10 @@ UDP 8889 被占用 —— 通常是另一個 CrackPre 還開著。
 **設定選了顯卡，狀態列還是顯示 `裝置 cpu`**
 依序檢查：(1)「推論框架」裝的是不是 GPU 版（顯示「（目前）」的那一項）；
 (2) 推論引擎跟框架對不對得上 —— ONNX Runtime GPU 版要配 `onnx` 引擎，
-PyTorch CUDA 版要配 `torchscript`；(3) 用 `onnx` 時 `models\model.onnx` 存在嗎；
-(4) 顯示記憶體是否不足。啟動主控台的 `[crack_engine]` 訊息會寫出實際的
-providers / device 與失敗原因。
+PyTorch CUDA 版要配 `torchscript`；(3) 模型檔在不在 —— `torchscript` 要
+`models\model_gpu.ts`（沒有就用 CPU 版），`onnx` 要 `models\model.onnx`；
+(4) 顯示記憶體是否不足。`[crack_engine]` 訊息會寫出實際的 device、用了哪個模型檔與
+失敗原因（安裝版寫在 `%APPDATA%\CrackPre\crackpre.log`）。
 
 **「安裝並重新啟動」後安裝視窗顯示失敗**
 視窗會停在 pip 的錯誤訊息，看完按 Enter 關閉。常見原因是網路中斷或磁碟空間不足

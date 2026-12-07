@@ -1,5 +1,38 @@
 # 更新紀錄
 
+## 3.7.1
+
+### 新增
+
+- **Windows 安裝檔** `CrackPre-Setup-<版本>.exe`（`installer/build_installer.py` 建置）。
+  內含 python.org 的 Python 3.12 與執行期套件，不凍結、保留 pip；安裝到使用者資料夾
+  （`%LOCALAPPDATA%\Programs\CrackPre`），不需要系統管理員權限。
+  安裝版的 `.env` 放在 `%APPDATA%\CrackPre`，升級或解除安裝都不會刪掉。
+- **CPU 與 GPU 各用自己的模型**：`model.ts`（CPU trace）與 `model_gpu.ts`（CUDA trace）。
+  TorchScript 會把 trace 時的裝置寫死在圖裡，CPU 版以 `map_location="cuda"` 硬搬上
+  顯卡只搬得動權重；現在 GPU 直接 `torch.jit.load(model_gpu.ts)`，不加 `map_location`。
+  沒有 GPU 版模型時退回 CPU 版跑在 CPU。
+- **第一次開啟時下載模型**：沒有模型就下載 `model.ts`；裝了 PyTorch CUDA 版後再詢問
+  下載 `model_gpu.ts`。顯示進度、可取消，完成後以 SHA-256 驗證。
+- **第一次開啟時推薦安裝 PyTorch**：依顯示卡、驅動與顯示記憶體推薦 CPU 版或
+  CUDA 版，一鍵安裝並自動重開。
+
+### 效能
+
+- **Tello 連續辨識不再空轉**。`TelloBackend.read()` 以前直接回最新一格，不管剛才
+  給過沒有；背景讀取端不停呼叫，變成霸佔 GIL 的忙迴圈（30 秒約 5,000 萬次），
+  把解碼、縮放、GUI 全拖慢。改成等到有新的一格才回傳（最多等 1 秒，逾時回最後一格；
+  重新連線時序號重算）：解碼 13 → 31 fps，辨識 0.5 → 6.6 fps。
+- **關掉 TorchScript profiling executor**。它在第 2 次執行與每個新輸入尺寸都重新
+  分析最佳化，單次 2~3.7 秒；Mask R-CNN 每張偵測數不同，最佳化幾乎無效。
+  關掉後 GPU（RTX 3060）穩定每張約 120~180 ms，結果相同。
+
+### 行為變更
+
+- **`pip install` 不再安裝 PyTorch**（README 步驟 2），交給 App 依硬體推薦。
+- 無主控台執行（`pythonw`，安裝版捷徑）時，訊息寫到 `%APPDATA%\CrackPre\crackpre.log`。
+- 沒有可用推論後端時，錯誤訊息第一行直接說明缺什麼（沒裝 PyTorch／沒有模型檔）。
+
 ## 3.7.0
 
 ### 新增

@@ -189,6 +189,8 @@ class TelloBackend(CaptureBackend):
     def __init__(self, tello=None) -> None:
         self._tello = tello
         self._owns = tello is None
+        self._reader = None      # read() 上次用的 TelloFrameReader
+        self._last_seq = 0       # read() 上次回傳那一格的序號
 
     def start(self) -> None:
         if self._tello is None:
@@ -203,18 +205,29 @@ class TelloBackend(CaptureBackend):
 
     #: 第一格畫面最多等這麼久；Tello 正常 streamon 後 2–3 秒就有畫面
     FIRST_FRAME_TIMEOUT_S = 10.0
+    #: 等下一格新畫面最多這麼久；超過（串流暫停／重連中）就先回最後一格
+    NEW_FRAME_TIMEOUT_S = 1.0
 
     def read(self) -> Optional[np.ndarray]:
+        """回傳**新的**一格；沒有新畫面時會等（最多 NEW_FRAME_TIMEOUT_S）。
+
+        以前直接回 reader.frame，不管是不是剛才給過的同一格。連續辨識的
+        _LatestFrameReader 會在背景不停呼叫 read()，於是變成忙迴圈：實測 30 秒
+        空轉約 5,000 萬次、霸佔 GIL，把解碼（13 fps）、縮放、貼 mask、GUI
+        全部拖慢，辨識只剩 0.5 fps。改成等新畫面之後：解碼 31 fps、辨識 6.6 fps。
+        """
         if self._tello is None:
             raise RuntimeError("backend not started")
         reader = ensure_frame_reader(self._tello)
-        frame = reader.frame
-        if frame is None:
+        if reader is not self._reader:       # 重新連線會換新的讀取器，序號重算
+            self._reader, self._last_seq = reader, 0
+        if reader.frame is None:
             if not reader.wait_frame(self.FIRST_FRAME_TIMEOUT_S):
                 raise RuntimeError(
                     f"Tello 影像串流 {self.FIRST_FRAME_TIMEOUT_S:.0f} 秒內沒有畫面，"
                     "請再按一次「連線」")
-            frame = reader.frame
+        frame, self._last_seq = reader.wait_newer(
+            self._last_seq, self.NEW_FRAME_TIMEOUT_S)
         return frame
 
     def stop(self) -> None:
@@ -270,7 +283,10 @@ class TelloFrameReader:
         self.address = address
         self.stopped = False
         self._frame: Optional[np.ndarray] = None
+        #: 每解出一格就 +1，讓讀取端分辨「新的一格」還是「同一格又拿一次」
+        self._seq = 0
         self._lock = threading.Lock()
+        self._new_frame = threading.Condition(self._lock)
         self._got_first = threading.Event()
         self.worker = threading.Thread(
             target=self._run, name="tello-video", daemon=True)
@@ -284,8 +300,21 @@ class TelloFrameReader:
     def wait_frame(self, timeout: float) -> bool:
         return self._got_first.wait(timeout)
 
+    def wait_newer(self, after_seq: int, timeout: float):
+        """等到出現比 ``after_seq`` 更新的一格，回傳 ``(frame, seq)``。
+
+        逾時（串流暫停、重連中）就回傳目前最後一格，seq 不變——呼叫端照舊拿得到
+        畫面，不會整個卡住；串流回來之後自然又拿到新的。
+        """
+        with self._new_frame:
+            self._new_frame.wait_for(
+                lambda: self._seq > after_seq or self.stopped, timeout)
+            return self._frame, self._seq
+
     def stop(self) -> None:
         self.stopped = True
+        with self._new_frame:
+            self._new_frame.notify_all()   # 叫醒卡在 wait_newer 的讀取端
 
     def _run(self) -> None:
         import av
@@ -306,8 +335,10 @@ class TelloFrameReader:
                     if self.stopped:
                         break
                     arr = frame.to_ndarray(format="bgr24")
-                    with self._lock:
+                    with self._new_frame:
                         self._frame = arr
+                        self._seq += 1
+                        self._new_frame.notify_all()
                     self._got_first.set()
             except Exception:
                 pass                    # 讀取逾時或解碼錯誤：重開

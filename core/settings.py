@@ -22,11 +22,20 @@ import os
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(HERE)
 
-#: .env 放在專案根目錄；HERE 這條是相容舊版把它放在模組旁邊的情況
-ENV_CANDIDATES = [
+#: 安裝檔會在程式資料夾放這個標記檔。安裝版的 .env 放使用者資料夾，
+#: 升級或解除安裝都不會把使用者填的金鑰刪掉。
+INSTALLED = os.path.exists(os.path.join(PROJECT_ROOT, ".installed"))
+USER_ENV = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
+                        "CrackPre", ".env")
+
+#: 原始碼版放專案根目錄；HERE 這條是相容舊版把它放在模組旁邊的情況
+ENV_CANDIDATES = ([USER_ENV] if INSTALLED else []) + [
     os.path.join(PROJECT_ROOT, ".env"),
     os.path.join(HERE, ".env"),
 ]
+
+#: 還沒有 .env 時，設定畫面存檔要寫到哪
+DEFAULT_ENV_PATH = USER_ENV if INSTALLED else os.path.join(PROJECT_ROOT, ".env")
 
 #: 已淘汰的 config.ini，只在 .env 缺項時當過渡 fallback
 LEGACY_CONFIG = os.path.join(PROJECT_ROOT, "legacy", "config.ini")

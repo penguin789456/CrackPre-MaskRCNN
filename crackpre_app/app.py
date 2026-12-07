@@ -241,6 +241,11 @@ def _selftest_model(app, frames):
         problems.append(f"框架下拉項目數不對：{dlg.framework_box.count()}")
     if dlg.install_plan is not None:
         problems.append("還沒按安裝就有 install_plan")
+    rec_key, rec_why = frameworks.recommend_torch()
+    if rec_key not in ("torch-cpu", "torch-cuda") or not rec_why:
+        problems.append(f"PyTorch 推薦結果不對：{rec_key} {rec_why}")
+    if crack_engine.is_loaded() and crack_engine.torch_needed():
+        problems.append("模型已經載入了，卻還判定需要安裝 PyTorch")
     dlg.close()
 
     # 強制 CPU 時，不管有沒有顯卡都必須跑在 CPU
@@ -596,6 +601,16 @@ def main() -> int:
     if win is not holder:
         holder.close()
     win.show()
+
+    # 安裝檔與 repo 都不含模型：第一次開啟時下載。
+    from .model_download import offer_model_download
+
+    offer_model_download(win)
+
+    # 預設安裝不含 PyTorch：第一次開啟時依硬體推薦一個版本安裝。
+    # 選了安裝就已經關掉視窗、交給安裝器，直接結束（還沒進 exec，quit() 無效）。
+    if win.offer_torch_install():
+        return 0
 
     # 啟動就開始載模型。載入含 warmup 要好幾秒，等到使用者按「連線」才開始
     # 的話那幾秒會被當成當掉。狀態顯示在畫面下方。

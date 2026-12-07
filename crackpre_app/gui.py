@@ -852,22 +852,65 @@ class MainWindow(QMainWindow):
                     crack_engine.current_device_setting()) != before:
                 self.reload_model()
 
-    def _restart_for_install(self, plan_key: str) -> None:
+    def offer_torch_install(self) -> bool:
+        """模型要靠 PyTorch 但還沒裝時，推薦一個版本讓使用者一鍵安裝。
+
+        預設的 pip 安裝不含 torch（依顯卡不同，該裝的版本差了 10 倍大小），
+        所以第一次開啟時由這裡依硬體推薦。回傳 True 表示已關閉程式去安裝了。
+        """
+        import crack_engine
+
+        from . import frameworks
+
+        if not crack_engine.torch_needed() or not frameworks.can_install()[0]:
+            return False
+
+        plans = frameworks.build_plans()
+        rec_key, why = frameworks.recommend_torch(plans)
+        options = [p for p in plans if p.key in ("torch-cpu", "torch-cuda") and p.ok]
+        options.sort(key=lambda p: p.key != rec_key)       # 推薦的排第一
+
+        box = QMessageBox(self)
+        box.setWindowTitle("需要安裝 PyTorch")
+        box.setIcon(QMessageBox.Question)
+        box.setText("裂縫辨識模型需要 PyTorch，這台電腦還沒有安裝。")
+        box.setInformativeText(
+            f"推薦：{next(p.label for p in options if p.key == rec_key)}\n"
+            f"理由：{why}\n\n"
+            "按下安裝後 CrackPre 會先關閉，在另一個視窗下載安裝，完成後自動重新開啟。"
+            "之後可以在「設定 → 推論框架」更換版本。")
+        buttons = {}
+        for p in options:
+            text = p.label + ("（推薦）" if p.key == rec_key else "")
+            btn = box.addButton(text, QMessageBox.AcceptRole)
+            buttons[btn] = p.key
+            if p.key == rec_key:
+                box.setDefaultButton(btn)
+        box.addButton("稍後", QMessageBox.RejectRole)
+        box.exec()
+
+        key = buttons.get(box.clickedButton())
+        if key is None:
+            return False
+        return self._restart_for_install(key)
+
+    def _restart_for_install(self, plan_key: str) -> bool:
         """關掉 CrackPre，讓安裝器在 DLL 解鎖後換掉推論框架再重開。"""
         from PySide6.QtWidgets import QApplication
 
         from . import frameworks
 
         if not self.close():             # 例如 Tello 還在飛、使用者按了取消
-            return
+            return False
         main_py = os.path.join(os.path.dirname(os.path.dirname(
             os.path.abspath(__file__))), "main.py")
         try:
             frameworks.launch(plan_key, main_py)
         except OSError as exc:
             QMessageBox.warning(None, "無法啟動安裝程式", str(exc))
-            return
+            return False
         QApplication.quit()
+        return True
 
     def _on_upload(self) -> None:
         path = self._selected_path()
